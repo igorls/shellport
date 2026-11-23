@@ -10,7 +10,11 @@ import {
   SPACE_CP,
   ATTR,
   BOX_DRAWING_SEGMENTS,
-  hexToRGBA,
+  parseCssColorRGBA,
+  buildPaletteRGBA,
+  resolvePackedColor,
+  resolveContrastCached,
+  resolveCursorAccentRGBA,
   rgbaToCSS,
 } from './constants.js'
 
@@ -21,23 +25,45 @@ export class CanvasRenderer {
     this.charWidth = 0
     this.charHeight = 0
     this.lastFont = null
+    this._contrastCache = new Map()
 
-    // Theme RGBA for packed cell resolution
-    this.themeFgRGBA = hexToRGBA(colors.foreground)
-    this.themeBgRGBA = hexToRGBA(colors.background)
+    // Create canvas
+    this.canvas = document.createElement('canvas')
+    this.canvas.className = 'term-canvas'
+    this.canvas.tabIndex = 0
+    this.canvas.style.display = 'block'
+    container.appendChild(this.canvas)
+
+    this._applyThemeColors(colors)
 
     // Glyph availability cache
     this._glyphCache = new Map()
     this._puaAvailable = false
     this._tofuData = null
 
-    // Create canvas
-    this.canvas = document.createElement('canvas')
-    this.canvas.className = 'term-canvas'
-    this.canvas.tabIndex = 0
-    container.appendChild(this.canvas)
-
     this.ctx = this.canvas.getContext('2d', { alpha: false })
+  }
+
+  _applyThemeColors(colors) {
+    this.colors = colors
+    this.themeFgRGBA = parseCssColorRGBA(colors.foreground, 0xe0e0e0ff)
+    this.themeBgRGBA = parseCssColorRGBA(colors.background, 0x0a0a0aff)
+    this.cursorRGBA = parseCssColorRGBA(colors.cursor, 0xa78bfaff)
+    this.paletteRGBA = buildPaletteRGBA(colors.palette)
+    this.minimumContrastRatio =
+      typeof colors.minimumContrastRatio === 'number'
+        ? colors.minimumContrastRatio
+        : (this.options.minimumContrastRatio ?? 1)
+    this.cursorAccentRGBA = resolveCursorAccentRGBA(
+      colors,
+      this.themeFgRGBA,
+      this.themeBgRGBA,
+      this.cursorRGBA
+    )
+    this._contrastCache.clear()
+    if (this.canvas && this.canvas.style) {
+      this.canvas.style.backgroundColor = colors.background
+    }
   }
 
   // ── Font Measurement ────────────────────────────────────────────────────
@@ -133,11 +159,17 @@ export class CanvasRenderer {
 
   resizeCanvas(containerRect) {
     const dpr = window.devicePixelRatio || 1
-    this.canvas.width = containerRect.width * dpr
-    this.canvas.height = containerRect.height * dpr
+    const nextW = Math.max(1, Math.round(containerRect.width * dpr))
+    const nextH = Math.max(1, Math.round(containerRect.height * dpr))
+    if (this.canvas.width !== nextW) this.canvas.width = nextW
+    if (this.canvas.height !== nextH) this.canvas.height = nextH
     this.canvas.style.width = containerRect.width + 'px'
     this.canvas.style.height = containerRect.height + 'px'
     this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+    // Paint theme background immediately after resizing the opaque backing store
+    // so the browser never composites the freshly zeroed black buffer.
+    this.ctx.fillStyle = this.colors.background
+    this.ctx.fillRect(0, 0, containerRect.width, containerRect.height)
     this.lastFont = null
   }
 
@@ -146,17 +178,28 @@ export class CanvasRenderer {
   _resolveBgRGBA(word0, fgRGBA, bgRGBA) {
     const flags = word0 & CELL_FLAGS_MASK
     if (flags & ATTR.INVERSE) {
-      return fgRGBA === COLOR_DEFAULT ? this.themeFgRGBA : fgRGBA
+      return resolvePackedColor(fgRGBA, this.themeFgRGBA, this.paletteRGBA)
     }
-    return bgRGBA === COLOR_DEFAULT ? this.themeBgRGBA : bgRGBA
+    return resolvePackedColor(bgRGBA, this.themeBgRGBA, this.paletteRGBA)
   }
 
-  _resolveFgRGBA(word0, fgRGBA, bgRGBA) {
+  _resolveFgRGBA(word0, fgRGBA, bgRGBA, enforceContrast = true) {
     const flags = word0 & CELL_FLAGS_MASK
-    if (flags & ATTR.INVERSE) {
-      return bgRGBA === COLOR_DEFAULT ? this.themeBgRGBA : bgRGBA
+    const resolvedFg =
+      flags & ATTR.INVERSE
+        ? resolvePackedColor(bgRGBA, this.themeBgRGBA, this.paletteRGBA)
+        : resolvePackedColor(fgRGBA, this.themeFgRGBA, this.paletteRGBA)
+    if (!enforceContrast || !(this.minimumContrastRatio > 1)) return resolvedFg
+    if (fgRGBA !== COLOR_DEFAULT && bgRGBA !== COLOR_DEFAULT && fgRGBA === bgRGBA) {
+      return resolvedFg
     }
-    return fgRGBA === COLOR_DEFAULT ? this.themeFgRGBA : fgRGBA
+    const resolvedBg = this._resolveBgRGBA(word0, fgRGBA, bgRGBA)
+    return resolveContrastCached(
+      this._contrastCache,
+      resolvedFg,
+      resolvedBg,
+      this.minimumContrastRatio
+    )
   }
 
   // ── Main Render ─────────────────────────────────────────────────────────
@@ -349,12 +392,27 @@ export class CanvasRenderer {
     }
     const textY = baseline + baseOffset
 
+    let blockPixelColor = null
     for (let i = 0; i < length; i++) {
       const off = rowOffset + (startX + i) * CELL_WORDS
       const cp = grid[off] >>> CELL_CP_SHIFT
       if (cp === SPACE_CP || cp === 0) continue
       const cx = (startX + i) * this.charWidth
-      if (cp >= 0x2500 && this.renderSpecialChar(cp, cx, baseline, textColor)) continue
+      if (cp >= 0x2500) {
+        const isPixelBlock =
+          cp >= 0x2580 && cp <= 0x259f && fgRGBA !== COLOR_DEFAULT && bgRGBA !== COLOR_DEFAULT
+        let specialColor = textColor
+        if (isPixelBlock) {
+          if (blockPixelColor === null) {
+            blockPixelColor = rgbaToCSS(this._resolveFgRGBA(flags, fgRGBA, bgRGBA, false))
+          }
+          specialColor = blockPixelColor
+        }
+        if (this.renderSpecialChar(cp, cx, baseline, specialColor)) {
+          if (specialColor !== textColor) this.ctx.fillStyle = textColor
+          continue
+        }
+      }
       if (!this._isGlyphRenderable(cp)) continue
       this.ctx.fillText(String.fromCodePoint(cp), cx, textY)
     }
@@ -561,7 +619,7 @@ export class CanvasRenderer {
           const cp = word0 >>> CELL_CP_SHIFT
           const cellFlags = word0 & CELL_FLAGS_MASK
           if (cp !== SPACE_CP && cp !== 0) {
-            this.ctx.fillStyle = this.colors.background
+            this.ctx.fillStyle = rgbaToCSS(this.cursorAccentRGBA)
             const cursorFontParts = []
             if (cellFlags & ATTR.BOLD) cursorFontParts.push('bold')
             if (cellFlags & ATTR.ITALIC) cursorFontParts.push('italic')
@@ -615,9 +673,7 @@ export class CanvasRenderer {
   // ── Lifecycle ───────────────────────────────────────────────────────────
 
   updateTheme(colors) {
-    this.colors = colors
-    this.themeFgRGBA = hexToRGBA(colors.foreground)
-    this.themeBgRGBA = hexToRGBA(colors.background)
+    this._applyThemeColors(colors)
   }
 
   destroy() {

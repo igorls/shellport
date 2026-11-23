@@ -13,6 +13,13 @@ export const CELL_WORDS = 4
 export const CELL_CP_SHIFT = 11
 export const CELL_FLAGS_MASK = 0x7ff
 export const COLOR_DEFAULT = 0
+/**
+ * Low-byte tag identifying a palette-indexed cell color (`0..255`).
+ * `COLOR_DEFAULT` uses `0x00`; packed truecolor RGB uses `0xff`, so `0x01`
+ * never collides with either and lets renderers recolor existing grid cells
+ * and server snapshots live when the active UI theme changes.
+ */
+export const COLOR_INDEX_TAG = 0x01
 export const SPACE_CP = 0x20
 const DEFAULT_SPACE_WORD0 = (SPACE_CP << CELL_CP_SHIFT) >>> 0
 
@@ -70,10 +77,167 @@ export function hexToRGBA(hex: string): number {
 }
 
 export function rgbPack(r: number, g: number, b: number): number {
-  return ((r << 24) | (g << 16) | (b << 8) | 0xff) >>> 0
+  return (((r & 0xff) << 24) | ((g & 0xff) << 16) | ((b & 0xff) << 8) | 0xff) >>> 0
+}
+
+export function packPaletteIndex(index: number): number {
+  return (((index & 0xff) << 8) | COLOR_INDEX_TAG) >>> 0
+}
+
+export function isPaletteIndex(packed: number): boolean {
+  return (packed & 0xff) === COLOR_INDEX_TAG
+}
+
+export function unpackPaletteIndex(packed: number): number {
+  return (packed >>> 8) & 0xff
 }
 
 export const XTERM_256_RGBA: number[] = XTERM_256_PALETTE.map(hexToRGBA)
+
+const HEX6_RE = /^#[0-9a-f]{6}$/i
+const HEX3_RE = /^#[0-9a-f]{3}$/i
+const RGBA_RE =
+  /^rgba?\(\s*([\d.]+)\s*[,\s]\s*([\d.]+)\s*[,\s]\s*([\d.]+)(?:\s*[,/]\s*([\d.]+%?))?\s*\)$/i
+
+/**
+ * Parse `#rrggbb`, `#rgb`, or `rgb(...)`/`rgba(...)` into a packed `0xRRGGBBAA`
+ * uint32 (alpha `0..255`). Falls back to `fallbackRGBA` if unparseable.
+ */
+export function parseCssColorRGBA(css: string | null | undefined, fallbackRGBA: number): number {
+  if (typeof css !== 'string') return fallbackRGBA >>> 0
+  const s = css.trim()
+  if (HEX6_RE.test(s)) return hexToRGBA(s)
+  if (HEX3_RE.test(s)) {
+    const r = parseInt(s[1]! + s[1]!, 16)
+    const g = parseInt(s[2]! + s[2]!, 16)
+    const b = parseInt(s[3]! + s[3]!, 16)
+    return rgbPack(r, g, b)
+  }
+  const m = RGBA_RE.exec(s)
+  if (m) {
+    const r = Math.max(0, Math.min(255, Math.round(Number(m[1]))))
+    const g = Math.max(0, Math.min(255, Math.round(Number(m[2]))))
+    const b = Math.max(0, Math.min(255, Math.round(Number(m[3]))))
+    let a = 255
+    if (m[4] !== undefined) {
+      const raw = m[4].endsWith('%') ? Number(m[4].slice(0, -1)) / 100 : Number(m[4])
+      if (Number.isFinite(raw)) a = Math.max(0, Math.min(255, Math.round(raw * 255)))
+    }
+    return ((r << 24) | (g << 16) | (b << 8) | a) >>> 0
+  }
+  return fallbackRGBA >>> 0
+}
+
+/**
+ * Build a 256-entry packed RGBA palette starting from the standard xterm-256
+ * table and overriding any entries supplied by the theme (typically 0..15).
+ */
+export function buildPaletteRGBA(palette?: readonly string[] | null): Uint32Array {
+  const out = new Uint32Array(256)
+  for (let i = 0; i < 256; i++) {
+    out[i] = XTERM_256_RGBA[i] ?? 0x000000ff
+  }
+  if (palette && palette.length > 0) {
+    const limit = Math.min(256, palette.length)
+    for (let i = 0; i < limit; i++) {
+      const entry = palette[i]
+      if (typeof entry === 'string') {
+        const trimmed = entry.trim()
+        if (HEX6_RE.test(trimmed) || HEX3_RE.test(trimmed)) {
+          out[i] = parseCssColorRGBA(trimmed, out[i]!)
+        }
+      }
+    }
+  }
+  return out
+}
+
+/** Resolve a packed cell color (default, palette-indexed, or direct RGBA). */
+export function resolvePackedColor(
+  packed: number,
+  fallbackRGBA: number,
+  paletteRGBA: ArrayLike<number> = XTERM_256_RGBA
+): number {
+  const u = packed >>> 0
+  if (u === COLOR_DEFAULT) return fallbackRGBA >>> 0
+  if ((u & 0xff) === COLOR_INDEX_TAG) {
+    return (paletteRGBA[(u >>> 8) & 0xff] ?? fallbackRGBA) >>> 0
+  }
+  return u
+}
+
+// Precomputed sRGB byte -> linear luminance LUT for fast WCAG 2.1 contrast math.
+const SRGB_TO_LINEAR = new Float64Array(256)
+for (let i = 0; i < 256; i++) {
+  const u = i / 255
+  SRGB_TO_LINEAR[i] = u <= 0.04045 ? u / 12.92 : ((u + 0.055) / 1.055) ** 2.4
+}
+
+function linearToSrgbByte(v: number): number {
+  const clamped = v <= 0 ? 0 : v >= 1 ? 1 : v
+  const s = clamped <= 0.0031308 ? clamped * 12.92 : 1.055 * clamped ** (1 / 2.4) - 0.055
+  return Math.max(0, Math.min(255, Math.round(s * 255)))
+}
+
+export function relativeLuminanceRGBA(rgba: number): number {
+  const r = (rgba >>> 24) & 0xff
+  const g = (rgba >>> 16) & 0xff
+  const b = (rgba >>> 8) & 0xff
+  return 0.2126 * SRGB_TO_LINEAR[r]! + 0.7152 * SRGB_TO_LINEAR[g]! + 0.0722 * SRGB_TO_LINEAR[b]!
+}
+
+export function contrastRatioRGBA(fg: number, bg: number): number {
+  const l1 = relativeLuminanceRGBA(fg)
+  const l2 = relativeLuminanceRGBA(bg)
+  return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05)
+}
+
+/**
+ * Adjust `fg` (packed `0xRRGGBBFF`) away from `bg` in linear sRGB until the
+ * pair clears `minRatio` (WCAG 2.1), preserving hue and returning `fg`
+ * untouched when it already clears `minRatio`.
+ */
+export function ensureContrastRGBA(fg: number, bg: number, minRatio: number): number {
+  const fgU = fg >>> 0
+  const bgU = bg >>> 0
+  if (minRatio <= 1) return fgU
+  if (contrastRatioRGBA(fgU, bgU) >= minRatio) return fgU
+
+  const bgLum = relativeLuminanceRGBA(bgU)
+  const whiteContrast = 1.05 / (bgLum + 0.05)
+  const blackContrast = (bgLum + 0.05) / 0.05
+  // Threshold L ≈ 0.1791 is the geometric midpoint where white and black have equal contrast (~4.58:1).
+  let towardWhite = bgLum < 0.1791287847
+  if (towardWhite && whiteContrast < minRatio && blackContrast > whiteContrast) towardWhite = false
+  else if (!towardWhite && blackContrast < minRatio && whiteContrast > blackContrast) {
+    towardWhite = true
+  }
+
+  const extreme = towardWhite ? 0xffffffff : 0x000000ff
+  if (contrastRatioRGBA(extreme, bgU) < minRatio) return extreme
+
+  const lr = SRGB_TO_LINEAR[(fgU >>> 24) & 0xff]!
+  const lg = SRGB_TO_LINEAR[(fgU >>> 16) & 0xff]!
+  const lb = SRGB_TO_LINEAR[(fgU >>> 8) & 0xff]!
+
+  let lo = 0
+  let hi = 1
+  let best = extreme
+  for (let step = 0; step < 12; step++) {
+    const mid = (lo + hi) * 0.5
+    const r = linearToSrgbByte(towardWhite ? lr + (1 - lr) * mid : lr * (1 - mid))
+    const g = linearToSrgbByte(towardWhite ? lg + (1 - lg) * mid : lg * (1 - mid))
+    const b = linearToSrgbByte(towardWhite ? lb + (1 - lb) * mid : lb * (1 - mid))
+    const candidate = rgbPack(r, g, b)
+    if (contrastRatioRGBA(candidate, bgU) >= minRatio) {
+      best = candidate
+      hi = mid
+    } else {
+      lo = mid
+    }
+  }
+  return best
+}
 
 export const DEC_SPECIAL_GRAPHICS: Record<string, string> = {
   '`': '◆',
@@ -842,8 +1006,8 @@ export class HeadlessTerm {
       const bg = (this.grid[off + 2] ?? 0) >>> 0
       cells[i] = {
         char: cp === 0 ? '' : String.fromCodePoint(cp),
-        fg: fg === COLOR_DEFAULT ? null : rgbaHex(fg),
-        bg: bg === COLOR_DEFAULT ? null : rgbaHex(bg),
+        fg: fg === COLOR_DEFAULT ? null : rgbaHex(resolvePackedColor(fg, COLOR_DEFAULT)),
+        bg: bg === COLOR_DEFAULT ? null : rgbaHex(resolvePackedColor(bg, COLOR_DEFAULT)),
         bold: !!(flags & ATTR.BOLD),
         dim: !!(flags & ATTR.DIM),
         italic: !!(flags & ATTR.ITALIC),
@@ -1621,17 +1785,17 @@ export class HeadlessTerm {
 
   private applySgrColor(params: number[], index: number, p: number): number {
     if (p >= 30 && p <= 37) {
-      this.curFg = XTERM_256_RGBA[p - 30] ?? COLOR_DEFAULT
+      this.curFg = packPaletteIndex(p - 30)
     } else if (p === 39) {
       this.curFg = COLOR_DEFAULT
     } else if (p >= 40 && p <= 47) {
-      this.curBg = XTERM_256_RGBA[p - 40] ?? COLOR_DEFAULT
+      this.curBg = packPaletteIndex(p - 40)
     } else if (p === 49) {
       this.curBg = COLOR_DEFAULT
     } else if (p >= 90 && p <= 97) {
-      this.curFg = XTERM_256_RGBA[p - 90 + 8] ?? COLOR_DEFAULT
+      this.curFg = packPaletteIndex(p - 90 + 8)
     } else if (p >= 100 && p <= 107) {
-      this.curBg = XTERM_256_RGBA[p - 100 + 8] ?? COLOR_DEFAULT
+      this.curBg = packPaletteIndex(p - 100 + 8)
     } else if (p === 38 || p === 48) {
       return this.applyExtendedColor(params, index, p === 38)
     }
@@ -1641,8 +1805,7 @@ export class HeadlessTerm {
   private applyExtendedColor(params: number[], index: number, isFg: boolean): number {
     const mode = params[index + 1]
     if (mode === 5) {
-      const color =
-        XTERM_256_RGBA[Math.max(0, Math.min(255, params[index + 2] || 0))] ?? COLOR_DEFAULT
+      const color = packPaletteIndex(Math.max(0, Math.min(255, params[index + 2] || 0)))
       if (isFg) this.curFg = color
       else this.curBg = color
       return index + 2

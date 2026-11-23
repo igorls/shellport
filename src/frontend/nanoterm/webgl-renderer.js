@@ -16,8 +16,11 @@ import {
   SPACE_CP,
   ATTR,
   BOX_DRAWING_SEGMENTS,
-  hexToRGBA,
-  rgbaToCSS,
+  parseCssColorRGBA,
+  buildPaletteRGBA,
+  resolvePackedColor,
+  resolveContrastCached,
+  resolveCursorAccentRGBA,
 } from './constants.js'
 
 // ── Shader Sources ──────────────────────────────────────────────────────────
@@ -63,9 +66,11 @@ uniform vec4 u_defaultBg;
 uniform ivec2 u_cursorPos;      // col, row
 uniform int u_cursorVisible;    // 0 = hidden, 1 = block, 2 = underline, 3 = bar
 uniform vec4 u_cursorColor;
+uniform vec4 u_cursorAccent;
 
 // Selection
 uniform ivec4 u_selection;      // startCol, startRow, endCol, endRow (-1 = no selection)
+uniform vec4 u_selectionColor;
 
 // SGR flag bits (must match ATTR constants)
 const uint FLAG_BOLD         = 1u;
@@ -398,7 +403,7 @@ void main() {
         }
 
         if (inSelection) {
-            color = mix(color, vec4(1.0, 1.0, 1.0, 0.3), 0.3);
+            color = mix(color, vec4(u_selectionColor.rgb, 1.0), u_selectionColor.a);
         }
     }
 
@@ -407,7 +412,7 @@ void main() {
         if (u_cursorVisible == 1) {
             // Block cursor
             color = u_cursorColor;
-            // Re-render glyph in background color for legibility
+            // Re-render glyph in cursor-accent color for legibility
             if (codepoint > 32u && atlasIdx > 0u) {
                 uint ax = (atlasIdx - 1u) % uint(u_atlasGridSize);
                 uint ay = (atlasIdx - 1u) / uint(u_atlasGridSize);
@@ -416,7 +421,7 @@ void main() {
                     (float(ay) * u_atlasCellSize.y + localUV.y * u_atlasCellSize.y) / u_atlasTexSize.y
                 );
                 vec4 g = texture(u_atlasTex, aUV);
-                color = mix(color, u_defaultBg, g.a);
+                color = mix(color, u_cursorAccent, g.a);
             }
         } else if (u_cursorVisible == 2) {
             // Underline cursor
@@ -445,10 +450,16 @@ export class WebGLRenderer {
     this.charWidth = 0
     this.charHeight = 0
     this._renderCols = 0
+    this._contrastCache = new Map()
 
-    // Theme colors as RGBA uint32
-    this.themeFgRGBA = hexToRGBA(colors.foreground)
-    this.themeBgRGBA = hexToRGBA(colors.background)
+    // Create canvas
+    this.canvas = document.createElement('canvas')
+    this.canvas.className = 'term-canvas'
+    this.canvas.tabIndex = 0
+    this.canvas.style.display = 'block'
+    container.appendChild(this.canvas)
+
+    this._applyThemeColors(colors)
 
     // Glyph availability cache (shared with CanvasRenderer approach)
     this._glyphCache = new Map()
@@ -473,14 +484,31 @@ export class WebGLRenderer {
     this._lastGridCols = 0
     this._lastGridRows = 0
 
-    // Create canvas
-    this.canvas = document.createElement('canvas')
-    this.canvas.className = 'term-canvas'
-    this.canvas.tabIndex = 0
-    container.appendChild(this.canvas)
-
     // Init WebGL2
     this._initGL()
+  }
+
+  _applyThemeColors(colors) {
+    this.colors = colors
+    this.themeFgRGBA = parseCssColorRGBA(colors.foreground, 0xe0e0e0ff)
+    this.themeBgRGBA = parseCssColorRGBA(colors.background, 0x0a0a0aff)
+    this.cursorRGBA = parseCssColorRGBA(colors.cursor, 0xa78bfaff)
+    this.selectionRGBA = parseCssColorRGBA(colors.selection, 0xa78bfa4d)
+    this.paletteRGBA = buildPaletteRGBA(colors.palette)
+    this.minimumContrastRatio =
+      typeof colors.minimumContrastRatio === 'number'
+        ? colors.minimumContrastRatio
+        : (this.options.minimumContrastRatio ?? 1)
+    this.cursorAccentRGBA = resolveCursorAccentRGBA(
+      colors,
+      this.themeFgRGBA,
+      this.themeBgRGBA,
+      this.cursorRGBA
+    )
+    this._contrastCache.clear()
+    if (this.canvas && this.canvas.style) {
+      this.canvas.style.backgroundColor = colors.background
+    }
   }
 
   // ── WebGL2 Initialization ───────────────────────────────────────────────
@@ -528,7 +556,9 @@ export class WebGLRenderer {
       'u_cursorPos',
       'u_cursorVisible',
       'u_cursorColor',
+      'u_cursorAccent',
       'u_selection',
+      'u_selectionColor',
     ]
     for (const n of names) {
       this.uniforms[n] = gl.getUniformLocation(prog, n)
@@ -828,13 +858,23 @@ export class WebGLRenderer {
 
   resizeCanvas(containerRect) {
     const dpr = window.devicePixelRatio || 1
-    this.canvas.width = containerRect.width * dpr
-    this.canvas.height = containerRect.height * dpr
+    const nextW = Math.max(1, Math.round(containerRect.width * dpr))
+    const nextH = Math.max(1, Math.round(containerRect.height * dpr))
+    if (this.canvas.width !== nextW) this.canvas.width = nextW
+    if (this.canvas.height !== nextH) this.canvas.height = nextH
     this.canvas.style.width = containerRect.width + 'px'
     this.canvas.style.height = containerRect.height + 'px'
 
     if (this.gl) {
       this.gl.viewport(0, 0, this.canvas.width, this.canvas.height)
+      const dbg = this.themeBgRGBA
+      this.gl.clearColor(
+        ((dbg >>> 24) & 0xff) / 255,
+        ((dbg >>> 16) & 0xff) / 255,
+        ((dbg >>> 8) & 0xff) / 255,
+        1.0
+      )
+      this.gl.clear(this.gl.COLOR_BUFFER_BIT)
     }
   }
 
@@ -942,13 +982,31 @@ export class WebGLRenderer {
     gl.uniform2i(this.uniforms.u_cursorPos, term.cursorX, term.cursorY)
     gl.uniform1i(this.uniforms.u_cursorVisible, cursorVis)
 
-    const cc = hexToRGBA(this.colors.cursor)
+    const cc = this.cursorRGBA
     gl.uniform4f(
       this.uniforms.u_cursorColor,
       ((cc >>> 24) & 0xff) / 255,
       ((cc >>> 16) & 0xff) / 255,
       ((cc >>> 8) & 0xff) / 255,
       (cc & 0xff) / 255
+    )
+
+    const ca = this.cursorAccentRGBA
+    gl.uniform4f(
+      this.uniforms.u_cursorAccent,
+      ((ca >>> 24) & 0xff) / 255,
+      ((ca >>> 16) & 0xff) / 255,
+      ((ca >>> 8) & 0xff) / 255,
+      1.0
+    )
+
+    const sc = this.selectionRGBA
+    gl.uniform4f(
+      this.uniforms.u_selectionColor,
+      ((sc >>> 24) & 0xff) / 255,
+      ((sc >>> 16) & 0xff) / 255,
+      ((sc >>> 8) & 0xff) / 255,
+      (sc & 0xff) / 255
     )
 
     // Selection
@@ -975,6 +1033,41 @@ export class WebGLRenderer {
   }
 
   // ── Build Visible Grid ──────────────────────────────────────────────────
+
+  _copyResolvedCell(gridData, destIdx, srcBuf, srcIdx) {
+    const word0 = srcBuf[srcIdx] >>> 0
+    const rawFg = srcBuf[srcIdx + 1] >>> 0
+    const rawBg = srcBuf[srcIdx + 2] >>> 0
+    const inverse = (word0 & ATTR.INVERSE) !== 0
+    const resolvedBg = inverse
+      ? resolvePackedColor(rawFg, this.themeFgRGBA, this.paletteRGBA)
+      : resolvePackedColor(rawBg, this.themeBgRGBA, this.paletteRGBA)
+    let resolvedFg = inverse
+      ? resolvePackedColor(rawBg, this.themeBgRGBA, this.paletteRGBA)
+      : resolvePackedColor(rawFg, this.themeFgRGBA, this.paletteRGBA)
+
+    if (this.minimumContrastRatio > 1) {
+      const cp = word0 >>> CELL_CP_SHIFT
+      const skipContrast =
+        rawFg !== COLOR_DEFAULT &&
+        rawBg !== COLOR_DEFAULT &&
+        (rawFg === rawBg || (cp >= 0x2580 && cp <= 0x259f))
+      if (!skipContrast) {
+        resolvedFg = resolveContrastCached(
+          this._contrastCache,
+          resolvedFg,
+          resolvedBg,
+          this.minimumContrastRatio
+        )
+      }
+    }
+
+    // Clear ATTR.INVERSE since inversion is already applied into resolvedFg/Bg.
+    gridData[destIdx + 0] = (word0 & ~ATTR.INVERSE) >>> 0
+    gridData[destIdx + 1] = resolvedFg
+    gridData[destIdx + 2] = resolvedBg
+    gridData[destIdx + 3] = srcBuf[srcIdx + 3] >>> 0
+  }
 
   _buildVisibleGrid(term) {
     const cols = term.cols
@@ -1004,10 +1097,7 @@ export class WebGLRenderer {
           const copyCount = Math.min(sbCols, cols)
           const destOff = destRow * cols * 4
           for (let x = 0; x < copyCount; x++) {
-            gridData[destOff + x * 4 + 0] = sbRow[x * CELL_WORDS + 0]
-            gridData[destOff + x * 4 + 1] = sbRow[x * CELL_WORDS + 1]
-            gridData[destOff + x * 4 + 2] = sbRow[x * CELL_WORDS + 2]
-            gridData[destOff + x * 4 + 3] = sbRow[x * CELL_WORDS + 3]
+            this._copyResolvedCell(gridData, destOff + x * 4, sbRow, x * CELL_WORDS)
           }
         }
         destRow++
@@ -1020,10 +1110,7 @@ export class WebGLRenderer {
         const srcOff = (activeStart + y) * cols * CELL_WORDS
         const destOff = destRow * cols * 4
         for (let x = 0; x < cols; x++) {
-          gridData[destOff + x * 4 + 0] = term.grid[srcOff + x * CELL_WORDS + 0]
-          gridData[destOff + x * 4 + 1] = term.grid[srcOff + x * CELL_WORDS + 1]
-          gridData[destOff + x * 4 + 2] = term.grid[srcOff + x * CELL_WORDS + 2]
-          gridData[destOff + x * 4 + 3] = term.grid[srcOff + x * CELL_WORDS + 3]
+          this._copyResolvedCell(gridData, destOff + x * 4, term.grid, srcOff + x * CELL_WORDS)
         }
         destRow++
       }
@@ -1033,10 +1120,7 @@ export class WebGLRenderer {
         const srcOff = y * cols * CELL_WORDS
         const destOff = y * cols * 4
         for (let x = 0; x < cols; x++) {
-          gridData[destOff + x * 4 + 0] = term.grid[srcOff + x * CELL_WORDS + 0]
-          gridData[destOff + x * 4 + 1] = term.grid[srcOff + x * CELL_WORDS + 1]
-          gridData[destOff + x * 4 + 2] = term.grid[srcOff + x * CELL_WORDS + 2]
-          gridData[destOff + x * 4 + 3] = term.grid[srcOff + x * CELL_WORDS + 3]
+          this._copyResolvedCell(gridData, destOff + x * 4, term.grid, srcOff + x * CELL_WORDS)
         }
       }
     }
@@ -1084,9 +1168,7 @@ export class WebGLRenderer {
   // ── Lifecycle ───────────────────────────────────────────────────────────
 
   updateTheme(colors) {
-    this.colors = colors
-    this.themeFgRGBA = hexToRGBA(colors.foreground)
-    this.themeBgRGBA = hexToRGBA(colors.background)
+    this._applyThemeColors(colors)
     // No atlas rebuild needed — glyphs are white, shader tints with fg/bg
   }
 

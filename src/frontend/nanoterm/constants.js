@@ -9,13 +9,60 @@ export {
   CELL_CP_SHIFT,
   CELL_FLAGS_MASK,
   COLOR_DEFAULT,
+  COLOR_INDEX_TAG,
   SPACE_CP,
   hexToRGBA,
   rgbPack,
+  packPaletteIndex,
+  isPaletteIndex,
+  unpackPaletteIndex,
+  parseCssColorRGBA,
+  buildPaletteRGBA,
+  resolvePackedColor,
+  relativeLuminanceRGBA,
+  contrastRatioRGBA,
+  ensureContrastRGBA,
   XTERM_256_RGBA,
   ATTR,
   DEC_SPECIAL_GRAPHICS,
 } from '../../vt.js'
+
+import { parseCssColorRGBA, contrastRatioRGBA, ensureContrastRGBA } from '../../vt.js'
+
+/**
+ * Resolve `fgRGBA` against `bgRGBA` with `minRatio`, using a zero-allocation
+ * 48-bit integer key (`24-bit RGB fg + 24-bit RGB bg < Number.MAX_SAFE_INTEGER`).
+ */
+export function resolveContrastCached(cache, fgRGBA, bgRGBA, minRatio) {
+  if (!(minRatio > 1)) return fgRGBA >>> 0
+  const fgU = fgRGBA >>> 0
+  const bgU = bgRGBA >>> 0
+  const key = (fgU >>> 8) * 16777216 + (bgU >>> 8)
+  let hit = cache.get(key)
+  if (hit === undefined) {
+    hit = ensureContrastRGBA(fgU, bgU, minRatio)
+    if (cache.size > 4096) cache.clear()
+    cache.set(key, hit)
+  }
+  return hit
+}
+
+/**
+ * Choose a high-contrast glyph color for text sitting underneath a solid block
+ * cursor: honors explicit `colors.cursorAccent`, otherwise picks whichever of
+ * `themeBgRGBA` / `themeFgRGBA` has stronger contrast on `cursorRGBA` and
+ * guarantees at least `max(4.5, minRatio)`.
+ */
+export function resolveCursorAccentRGBA(colors, themeFgRGBA, themeBgRGBA, cursorRGBA) {
+  if (colors.cursorAccent) {
+    return parseCssColorRGBA(colors.cursorAccent, themeBgRGBA)
+  }
+  const bgC = contrastRatioRGBA(themeBgRGBA, cursorRGBA)
+  const fgC = contrastRatioRGBA(themeFgRGBA, cursorRGBA)
+  const picked = bgC >= fgC ? themeBgRGBA : themeFgRGBA
+  const minRatio = colors.minimumContrastRatio > 1 ? colors.minimumContrastRatio : 4.5
+  return ensureContrastRGBA(picked, cursorRGBA, minRatio)
+}
 
 // CSS color string cache (terminals use <50 distinct colors)
 export const _cssCache = new Map()

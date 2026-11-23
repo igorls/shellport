@@ -3,7 +3,22 @@
  */
 
 import { describe, test, expect } from 'bun:test'
-import { HeadlessTerm, findUrlAt, findUrlRangeAt, logicalRangeToSpans } from './vt.js'
+import {
+  HeadlessTerm,
+  CELL_WORDS,
+  COLOR_DEFAULT,
+  buildPaletteRGBA,
+  contrastRatioRGBA,
+  ensureContrastRGBA,
+  findUrlAt,
+  findUrlRangeAt,
+  hexToRGBA,
+  isPaletteIndex,
+  logicalRangeToSpans,
+  parseCssColorRGBA,
+  resolvePackedColor,
+  unpackPaletteIndex,
+} from './vt.js'
 
 describe('HeadlessTerm soft-wrap reflow', () => {
   test('unwraps and rewraps soft-wrapped logical lines losslessly across width changes', () => {
@@ -210,5 +225,83 @@ describe('OSC string cancel', () => {
     }
     term.write('\x1b]52;c;SGVsbG8=\x1bAQQ\\')
     expect(writes).toEqual([])
+  })
+})
+
+describe('Theme-aware ANSI palette indexing & contrast enforcement', () => {
+  test('ANSI 16 and 256-color cells store palette indices that recolor live across snapshots', () => {
+    const src = new HeadlessTerm(undefined, { cols: 30, rows: 2 })
+    // PowerShell-like prompt: brightYellow command + brightWhite arg + truecolor tag
+    src.write(
+      '\x1b[93mgrok\x1b[0m \x1b[97mupdate\x1b[0m \x1b[38;5;3mwarn\x1b[0m \x1b[38;2;255;255;255mraw\x1b[0m'
+    )
+
+    const snap = src.exportSnapshot()
+    const dst = new HeadlessTerm(undefined, { cols: 30, rows: 2 })
+    dst.restoreSnapshot(snap)
+
+    const cmdFg = dst.grid[1]!
+    const argFg = dst.grid[5 * CELL_WORDS + 1]!
+    const idx3Fg = dst.grid[12 * CELL_WORDS + 1]!
+    const trueFg = dst.grid[17 * CELL_WORDS + 1]!
+
+    expect(isPaletteIndex(cmdFg)).toBe(true)
+    expect(unpackPaletteIndex(cmdFg)).toBe(11) // brightYellow
+    expect(isPaletteIndex(argFg)).toBe(true)
+    expect(unpackPaletteIndex(argFg)).toBe(15) // brightWhite
+    expect(isPaletteIndex(idx3Fg)).toBe(true)
+    expect(unpackPaletteIndex(idx3Fg)).toBe(3) // yellow
+    expect(isPaletteIndex(trueFg)).toBe(false)
+    expect(trueFg).toBe(hexToRGBA('#ffffff'))
+
+    // Resolving the same grid cell under a light palette vs dark palette produces each theme's colors
+    const lightPalette = buildPaletteRGBA([
+      '#161c22',
+      '#b42318',
+      '#15683a',
+      '#7a4900',
+      '#1d4ed8',
+      '#86198f',
+      '#0e6b78',
+      '#343c47',
+      '#4b5563',
+      '#a61b1b',
+      '#115e3b',
+      '#734200',
+      '#1e40af',
+      '#701a75',
+      '#0b5f6e',
+      '#11161d',
+    ])
+    expect(resolvePackedColor(cmdFg, COLOR_DEFAULT, lightPalette)).toBe(hexToRGBA('#734200'))
+    expect(resolvePackedColor(argFg, COLOR_DEFAULT, lightPalette)).toBe(hexToRGBA('#11161d'))
+    expect(resolvePackedColor(idx3Fg, COLOR_DEFAULT, lightPalette)).toBe(hexToRGBA('#7a4900'))
+    // dumpGrid still decodes to #rrggbb hex strings for backwards compatibility
+    expect(dst.dumpGrid().cells[0]?.fg).toBe('#fde047')
+    expect(dst.dumpGrid().cells[17]?.fg).toBe('#ffffff')
+  })
+
+  test('ensureContrastRGBA lifts unreadable truecolor fg on light and dark grounds while preserving passing pairs', () => {
+    const fogBg = hexToRGBA('#dde2e6')
+    const darkBg = hexToRGBA('#0a0a12')
+
+    const whiteOnFog = ensureContrastRGBA(hexToRGBA('#ffffff'), fogBg, 4.5)
+    expect(contrastRatioRGBA(whiteOnFog, fogBg)).toBeGreaterThanOrEqual(4.5)
+
+    const yellowOnFog = ensureContrastRGBA(hexToRGBA('#fde047'), fogBg, 4.5)
+    expect(contrastRatioRGBA(yellowOnFog, fogBg)).toBeGreaterThanOrEqual(4.5)
+
+    const navyOnDark = ensureContrastRGBA(hexToRGBA('#000060'), darkBg, 4.5)
+    expect(contrastRatioRGBA(navyOnDark, darkBg)).toBeGreaterThanOrEqual(4.5)
+
+    // Already-readable color stays untouched
+    const ink = hexToRGBA('#161c22')
+    expect(ensureContrastRGBA(ink, fogBg, 4.5)).toBe(ink)
+  })
+
+  test('parseCssColorRGBA parses hex and rgba strings cleanly', () => {
+    expect(parseCssColorRGBA('#dde2e6', 0)).toBe(0xdde2e6ff)
+    expect(parseCssColorRGBA('#abc', 0)).toBe(0xaabbccff)
+    expect(parseCssColorRGBA('rgba(142, 35, 80, 0.22)', 0)).toBe(0x8e235038)
   })
 })

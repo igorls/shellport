@@ -36,6 +36,7 @@ class NanoTermV2 extends HeadlessTerm {
       renderer: options.renderer || 'auto', // 'auto' | 'canvas' | 'webgl'
       autoFocus: options.autoFocus !== false,
       passiveQueries: options.passiveQueries === true,
+      minimumContrastRatio: options.minimumContrastRatio ?? 1,
     }
 
     // Theme colors
@@ -44,8 +45,17 @@ class NanoTermV2 extends HeadlessTerm {
       background: theme.background || '#0a0a0a',
       foreground: theme.foreground || '#e0e0e0',
       cursor: theme.cursor || '#a78bfa',
+      cursorAccent: theme.cursorAccent || null,
       selection: theme.selection || 'rgba(167, 139, 250, 0.3)',
       palette: theme.palette || XTERM_256_PALETTE,
+      minimumContrastRatio:
+        typeof theme.minimumContrastRatio === 'number'
+          ? theme.minimumContrastRatio
+          : this.options.minimumContrastRatio,
+    }
+
+    if (this.container && this.container.style) {
+      this.container.style.backgroundColor = this.colors.background
     }
 
     // Create renderer with auto-detection and fallback
@@ -193,12 +203,14 @@ class NanoTermV2 extends HeadlessTerm {
 
     const targetCols = Math.max(1, Math.floor((rect.width - pad * 2) / this.charWidth))
     const targetRows = Math.max(1, Math.floor((rect.height - pad * 2) / this.charHeight))
+    const targetCanvasW = Math.max(1, Math.round(rect.width * dpr))
+    const targetCanvasH = Math.max(1, Math.round(rect.height * dpr))
 
     if (
       targetCols === this.cols &&
       targetRows === this.rows &&
-      this.canvas.width === rect.width * dpr &&
-      this.canvas.height === rect.height * dpr
+      this.canvas.width === targetCanvasW &&
+      this.canvas.height === targetCanvasH
     ) {
       this.triggerRender()
       return
@@ -217,7 +229,10 @@ class NanoTermV2 extends HeadlessTerm {
       }, 150)
     }
 
-    this.triggerRender()
+    // Paint synchronously after mutating canvas dimensions: setting canvas.width
+    // or canvas.height resets an opaque (`alpha: false`) backing store to black,
+    // so deferring to rAF leaves a visible black frame on light themes.
+    this.render()
   }
 
   /** Resize the host element so the terminal has an exact cell grid. */
@@ -770,17 +785,31 @@ class NanoTermV2 extends HeadlessTerm {
   }
 
   setTheme(theme) {
+    if (!theme) return
     if (theme.background) this.colors.background = theme.background
     if (theme.foreground) this.colors.foreground = theme.foreground
     if (theme.cursor) this.colors.cursor = theme.cursor
+    if ('cursorAccent' in theme) this.colors.cursorAccent = theme.cursorAccent || null
+    else this.colors.cursorAccent = null
     if (theme.selection) this.colors.selection = theme.selection
     if (theme.palette) this.colors.palette = theme.palette
+    if (typeof theme.minimumContrastRatio === 'number') {
+      this.colors.minimumContrastRatio = theme.minimumContrastRatio
+    }
+
+    if (this.container && this.container.style) {
+      this.container.style.backgroundColor = this.colors.background
+    }
 
     if (this.renderer && this.renderer.updateTheme) {
       this.renderer.updateTheme(this.colors)
     }
 
-    this.triggerRender()
+    if (this.canvas && this.canvas.width > 0 && this.canvas.height > 0 && !this._isDestroyed) {
+      this.render()
+    } else {
+      this.triggerRender()
+    }
   }
 
   setFontSize(size) {
